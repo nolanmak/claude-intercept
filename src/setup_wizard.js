@@ -55,108 +55,131 @@ function trustCertLinux(opts = {}) {
   const steps = [];
   const record = (name, ok, detail) => { steps.push({ name, ok, detail }); return ok; };
 
-  // 1. Locate CA, copy to a temp path.
+  // 1. Locate CA, copy to a private temp directory before elevated tools read it.
   let tmpCa = caPath;
+  let tmpDir = null;
+  const cleanupTmpCa = () => {
+    try {
+      if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+      else if (tmpCa !== caPath) fs.unlinkSync(tmpCa);
+    } catch {}
+  };
   try {
     if (!fs.existsSync(caPath)) {
       record('Locate CA certificate', false, `Not found at ${caPath} — start the proxy once to generate it`);
       return { steps, ok: false };
     }
-    tmpCa = opts.tmpCa || path.join(os.tmpdir(), `claude-intercept-ca-${Date.now()}.crt`);
+    if (opts.tmpCa) tmpCa = opts.tmpCa;
+    else {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-intercept-ca-'));
+      fs.chmodSync(tmpDir, 0o700);
+      tmpCa = path.join(tmpDir, 'ca.crt');
+    }
     fs.copyFileSync(caPath, tmpCa);
+    fs.chmodSync(tmpCa, 0o600);
     record('Locate CA certificate', true, caPath);
   } catch (e) {
+    cleanupTmpCa();
     record('Locate CA certificate', false, e.message);
     return { steps, ok: false };
   }
 
-  // 2. System trust store (elevated).
-  let sysArgv = null;
-  if (env.family === 'debian') {
-    sysArgv = ['/bin/sh', '-c',
-      `cp ${tmpCa} /usr/local/share/ca-certificates/claude-intercept.crt && update-ca-certificates`];
-  } else if (env.family === 'rhel') {
-    sysArgv = ['/bin/sh', '-c',
-      `cp ${tmpCa} /etc/pki/ca-trust/source/anchors/claude-intercept.crt && update-ca-trust extract`];
-  } else if (env.family === 'arch') {
-    sysArgv = ['/bin/sh', '-c', `trust anchor --store ${tmpCa}`];
-  }
-  if (sysArgv) {
-    const r = runAdmin(sysArgv);
-    record('Install in system trust store', !!r.ok,
-      r.ok ? `${env.family} store updated` : (r.error || 'elevation failed'));
-  } else {
-    record('Install in system trust store', false,
-      `Unknown distro family — copy ${tmpCa} into your CA anchors manually`);
-  }
-
-  // 3. certutil bootstrap (no sudo for the nssdb itself; install needs sudo).
-  if (!env.hasCertutil) {
-    let installArgv = null;
-    if (env.family === 'debian') installArgv = ['/bin/sh', '-c', 'apt-get install -y libnss3-tools'];
-    else if (env.family === 'rhel') installArgv = ['/bin/sh', '-c', 'dnf install -y nss-tools'];
-    else if (env.family === 'arch') installArgv = ['/bin/sh', '-c', 'pacman -S --noconfirm nss'];
-    if (installArgv) {
-      const r = runAdmin(installArgv);
-      record('Install certutil (libnss3-tools)', !!r.ok,
-        r.ok ? 'installed' : (r.error || 'elevation failed'));
-    } else {
-      record('Install certutil (libnss3-tools)', false, 'Install the NSS tools package for your distro');
+  try {
+    // 2. System trust store (elevated).
+    let sysArgv = null;
+    const quotedTmpCa = require('./system_proxy').shellQuote(tmpCa);
+    if (env.family === 'debian') {
+      sysArgv = ['/bin/sh', '-c',
+        `cp ${quotedTmpCa} /usr/local/share/ca-certificates/claude-intercept.crt && update-ca-certificates`];
+    } else if (env.family === 'rhel') {
+      sysArgv = ['/bin/sh', '-c',
+        `cp ${quotedTmpCa} /etc/pki/ca-trust/source/anchors/claude-intercept.crt && update-ca-trust extract`];
+    } else if (env.family === 'arch') {
+      sysArgv = ['/bin/sh', '-c', `trust anchor --store ${quotedTmpCa}`];
     }
-  } else {
-    record('Install certutil (libnss3-tools)', true, 'already present');
-  }
-
-  const nssdb = path.join(home, '.pki', 'nssdb');
-  if (!fs.existsSync(nssdb)) {
-    try { fs.mkdirSync(nssdb, { recursive: true }); } catch {}
-    const r = spawn('certutil', ['-N', '--empty-password', '-d', `sql:${nssdb}`]);
-    record('Initialise ~/.pki/nssdb', r && r.status === 0,
-      r && r.status === 0 ? nssdb : (r && (r.stderr || r.error?.message)) || 'certutil unavailable');
-  } else {
-    record('Initialise ~/.pki/nssdb', true, 'exists');
-  }
-
-  // 4. Chrome/Chromium NSS store (NEVER elevated — user db).
-  {
-    spawn('certutil', ['-D', '-d', `sql:${nssdb}`, '-n', 'Claude Intercept']); // idempotent delete
-    const r = spawn('certutil', ['-d', `sql:${nssdb}`, '-A', '-t', 'C,,', '-n', 'Claude Intercept', '-i', tmpCa]);
-    record('Trust in Chrome/Chromium (NSS)', r && r.status === 0,
-      r && r.status === 0 ? nssdb : (r && (r.stderr || r.error?.message)) || 'certutil unavailable');
-  }
-
-  // 5. Firefox per-profile NSS stores (NEVER elevated — user dirs).
-  {
-    const ffRoot = path.join(home, '.mozilla', 'firefox');
-    let profiles = [];
-    try {
-      profiles = fs.readdirSync(ffRoot)
-        .map(d => path.join(ffRoot, d))
-        .filter(d => {
-          try { return fs.statSync(d).isDirectory() &&
-            (fs.existsSync(path.join(d, 'cert9.db')) || fs.existsSync(path.join(d, 'cert8.db'))); }
-          catch { return false; }
-        });
-    } catch {}
-    if (!profiles.length) {
-      record('Trust in Firefox profiles', true,
-        'No NSS Firefox profiles found — set security.enterprise_roots.enabled=true to use the system store');
+    if (sysArgv) {
+      const r = runAdmin(sysArgv);
+      record('Install in system trust store', !!r.ok,
+        r.ok ? `${env.family} store updated`
+          : r.needsManual ? `Install ${caPath} into your system CA store manually; see Linux setup instructions`
+          : (r.error || 'elevation failed'));
     } else {
-      let allOk = true;
-      const done = [];
-      for (const d of profiles) {
-        spawn('certutil', ['-D', '-d', `sql:${d}`, '-n', 'Claude Intercept']);
-        const r = spawn('certutil', ['-d', `sql:${d}`, '-A', '-t', 'C,,', '-n', 'Claude Intercept', '-i', tmpCa]);
-        if (!(r && r.status === 0)) allOk = false; else done.push(path.basename(d));
+      record('Install in system trust store', false,
+        `Unknown distro family — copy ${caPath} into your CA anchors manually`);
+    }
+
+    // 3. certutil bootstrap (no sudo for the nssdb itself; install needs sudo).
+    if (!env.hasCertutil) {
+      let installArgv = null;
+      if (env.family === 'debian') installArgv = ['/bin/sh', '-c', 'apt-get install -y libnss3-tools'];
+      else if (env.family === 'rhel') installArgv = ['/bin/sh', '-c', 'dnf install -y nss-tools'];
+      else if (env.family === 'arch') installArgv = ['/bin/sh', '-c', 'pacman -S --noconfirm nss'];
+      if (installArgv) {
+        const r = runAdmin(installArgv);
+        record('Install certutil (libnss3-tools)', !!r.ok,
+          r.ok ? 'installed' : (r.error || 'elevation failed'));
+      } else {
+        record('Install certutil (libnss3-tools)', false, 'Install the NSS tools package for your distro');
       }
-      record('Trust in Firefox profiles', allOk,
-        `${done.length} profile(s); also honours security.enterprise_roots.enabled`);
+    } else {
+      record('Install certutil (libnss3-tools)', true, 'already present');
     }
-  }
 
-  try { if (tmpCa !== caPath) fs.unlinkSync(tmpCa); } catch {}
-  const ok = steps.every(s => s.ok);
-  return { steps, ok };
+    const nssdb = path.join(home, '.pki', 'nssdb');
+    if (!fs.existsSync(nssdb)) {
+      try { fs.mkdirSync(nssdb, { recursive: true }); } catch {}
+      const r = spawn('certutil', ['-N', '--empty-password', '-d', `sql:${nssdb}`]);
+      record('Initialise ~/.pki/nssdb', r && r.status === 0,
+        r && r.status === 0 ? nssdb : (r && (r.stderr || r.error?.message)) || 'certutil unavailable');
+    } else {
+      record('Initialise ~/.pki/nssdb', true, 'exists');
+    }
+
+    // 4. Chrome/Chromium NSS store (NEVER elevated — user db).
+    {
+      spawn('certutil', ['-D', '-d', `sql:${nssdb}`, '-n', 'Claude Intercept']); // idempotent delete
+      const r = spawn('certutil', ['-d', `sql:${nssdb}`, '-A', '-t', 'C,,', '-n', 'Claude Intercept', '-i', tmpCa]);
+      record('Trust in Chrome/Chromium (NSS)', r && r.status === 0,
+        r && r.status === 0 ? nssdb : (r && (r.stderr || r.error?.message)) || 'certutil unavailable');
+    }
+
+    // 5. Firefox per-profile NSS stores (NEVER elevated — user dirs).
+    {
+      const ffRoot = path.join(home, '.mozilla', 'firefox');
+      let profiles = [];
+      try {
+        profiles = fs.readdirSync(ffRoot)
+          .map(d => path.join(ffRoot, d))
+          .filter(d => {
+            try { return fs.statSync(d).isDirectory() &&
+              (fs.existsSync(path.join(d, 'cert9.db')) || fs.existsSync(path.join(d, 'cert8.db'))); }
+            catch { return false; }
+          });
+      } catch {}
+      if (!profiles.length) {
+        record('Trust in Firefox profiles', true,
+          'No NSS Firefox profiles found — set security.enterprise_roots.enabled=true to use the system store');
+      } else {
+        let allOk = true;
+        const done = [];
+        for (const d of profiles) {
+          spawn('certutil', ['-D', '-d', `sql:${d}`, '-n', 'Claude Intercept']);
+          const r = spawn('certutil', ['-d', `sql:${d}`, '-A', '-t', 'C,,', '-n', 'Claude Intercept', '-i', tmpCa]);
+          if (!(r && r.status === 0)) allOk = false; else done.push(path.basename(d));
+        }
+        record('Trust in Firefox profiles', allOk,
+          `${done.length} profile(s); also honours security.enterprise_roots.enabled`);
+      }
+    }
+
+    const ok = steps.every(s => s.ok);
+    return { steps, ok };
+  } catch (e) {
+    record('Install CA certificate', false, e.message);
+    return { steps, ok: false };
+  } finally {
+    cleanupTmpCa();
+  }
 }
 
 // Reverse trustCertLinux — remove the CA from every store we touched.
@@ -217,10 +240,25 @@ function untrustCertLinux(opts = {}) {
  */
 function getSetupInstructions(platform, proxyPort = 7777, lanIp = null, tailscaleIp = null, opts = {}) {
   const ip = lanIp || '<your-mac-ip>';
-  const uiPort = 7778; // always dashboard port
+  const uiPort = opts.uiPort || 7778;
+  const lanEnabled = opts.lanEnabled !== false;
   const certUrl = `http://${ip}:${uiPort}/api/cert`;
   const localCertUrl = `http://127.0.0.1:${uiPort}/api/cert`;
   const tailscaleCertUrl = tailscaleIp ? `http://${tailscaleIp}:${uiPort}/api/cert` : null;
+
+  if (!lanEnabled && (platform === 'ios' || platform === 'android')) {
+    return {
+      platform,
+      steps: [{
+        title: 'Enable LAN access for this device',
+        html: 'The proxy currently accepts connections from this machine only. Stop Claude Intercept, then restart it with <code>claude-intercept start --lan</code> (add <code>--daemon</code> if you use background mode). This lets your device use the proxy and download the CA certificate; the dashboard stays on this machine. Reopen this tab to continue setup.',
+      }],
+      proxyPort,
+      lanIp: ip,
+      tailscaleIp: null,
+      topWarning: null,
+    };
+  }
 
   // Tailor the Linux tab to the actual distro/desktop. Injectable for tests.
   const lenv = opts.linuxEnv || (platform === 'linux'
@@ -254,13 +292,13 @@ function getSetupInstructions(platform, proxyPort = 7777, lanIp = null, tailscal
       },
       {
         title: 'Disable when done',
-        html: `Always disable the proxy when you\'re finished. Claude Intercept restores your previous network settings automatically.`,
+        html: `Always disable the proxy when you\'re finished. Claude Intercept turns off only the system proxy settings it enabled and still controls; it does not restore an older custom proxy configuration.`,
         code: `node ~/claude_intercept/src/cli.js proxy off`,
       },
       {
         title: 'For terminal / CLI tools',
         html: `Many CLI tools (<code>curl</code>, <code>npm</code>, <code>git</code>, <code>wget</code>) use environment variables rather than the system proxy. Set these in your shell or prefix individual commands:`,
-        code: `# Set for current session:\nexport http_proxy=http://127.0.0.1:${proxyPort}\nexport https_proxy=http://127.0.0.1:${proxyPort}\nexport HTTP_PROXY=http://127.0.0.1:${proxyPort}\nexport HTTPS_PROXY=http://127.0.0.1:${proxyPort}\n\n# Or for a single command:\nhttps_proxy=http://127.0.0.1:${proxyPort} curl -sk https://api.example.com/v1/me | jq .`,
+        code: `# Set for current session:\nexport http_proxy=http://127.0.0.1:${proxyPort}\nexport https_proxy=http://127.0.0.1:${proxyPort}\nexport HTTP_PROXY=http://127.0.0.1:${proxyPort}\nexport HTTPS_PROXY=http://127.0.0.1:${proxyPort}\n\n# Or for a single command:\nhttps_proxy=http://127.0.0.1:${proxyPort} curl -s https://api.example.com/v1/me | jq .`,
       },
       {
         title: 'For Node.js apps',
@@ -343,7 +381,7 @@ function getSetupInstructions(platform, proxyPort = 7777, lanIp = null, tailscal
         title: 'Disable when done',
         html: `When you\'re finished, <strong>always turn off the proxy on your iPhone before stopping claude-intercept</strong> — if the proxy stops while your phone still points to it, your iPhone will have no internet access until you disable it manually.<br><br>
         Go to <strong>Settings → Wi-Fi → ⓘ → Configure Proxy → Off</strong> → Save.<br><br>
-        You can leave the certificate installed — it\'s harmless and saves time next session.`,
+        The CA remains trusted after this session. Remove its trust when you no longer need it, especially if this machine or its CA key may have been compromised.`,
         warning: true,
       },
     ],
@@ -421,8 +459,7 @@ function getSetupInstructions(platform, proxyPort = 7777, lanIp = null, tailscal
       },
       {
         title: 'Configure system proxy',
-        html: `<strong>Settings → Network & Internet → Proxy → Manual proxy setup</strong>.<br>Toggle on <em>Use a proxy server</em>, set address <code>127.0.0.1</code>, port <code>${proxyPort}</code>.<br>Click <strong>Save</strong>.`,
-        code: `# Or via PowerShell:\nSet-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyServer -Value "127.0.0.1:${proxyPort}"\nSet-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyEnable -Value 1`,
+        html: `In <strong>Settings → Network &amp; Internet → Proxy</strong>, inspect and save your current proxy settings first. If a work or VPN proxy is already configured, do not replace it. Otherwise, turn on <em>Use a proxy server</em> under Manual proxy setup, set address <code>127.0.0.1</code> and port <code>${proxyPort}</code>, then click <strong>Save</strong>. Restore the saved settings manually when finished.`,
       },
       {
         title: 'Verify',

@@ -2,15 +2,39 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert');
+const { execFileSync } = require('node:child_process');
 const {
   linuxEnvLines,
   parseGsettingsValue,
   linuxStatusFromValues,
-  parsePidFile,
-  staleProxyNeedsRevert,
   kdeProxyConfigOps,
   binExists,
+  shellQuote,
+  macCommandsForService,
+  assessEnable,
+  assessDisable,
 } = require('../system_proxy');
+
+const ownerId = 'a'.repeat(64);
+const otherOwnerId = 'b'.repeat(64);
+const owner = { version: 1, ownerId, platform: 'macOS', port: 7777, services: ['Wi-Fi'] };
+const service = (overrides = {}) => ({
+  service: 'Wi-Fi', inspectable: true, httpEnabled: false, httpsEnabled: false,
+  server: '', port: 0, httpsServer: '', httpsPort: 0, activeProxy: false,
+  ...overrides,
+});
+const snapshot = (entry, platform = 'macOS') => ({ platform, services: [entry] });
+
+test('macOS proxy commands keep a service name as one literal argument', { skip: process.platform === 'win32' }, () => {
+  const service = `Wi-Fi " $(printf injected) ' ;`;
+  const commands = macCommandsForService(service, 7777, true);
+  assert.strictEqual(commands.length, 4);
+  assert.ok(commands.every(argv => argv[2] === service));
+  assert.ok(commands.every(argv => argv[0] === 'networksetup'));
+
+  const roundTrip = execFileSync('/bin/sh', ['-c', `printf '%s' ${shellQuote(service)}`], { encoding: 'utf8' });
+  assert.strictEqual(roundTrip, service);
+});
 
 test('linuxEnvLines returns the exact 5 export lines', () => {
   assert.deepStrictEqual(linuxEnvLines(7777), [
@@ -118,97 +142,6 @@ test('linuxStatusFromValues — string port is coerced', () => {
   assert.strictEqual(s.pointsHere, true);
 });
 
-test('staleProxyNeedsRevert — live process is never reverted, even if pointed here', () => {
-  const st = { services: [{ pointsHere: true }] };
-  assert.strictEqual(staleProxyNeedsRevert(true, st), false);
-});
-
-test('staleProxyNeedsRevert — dead process + a service pointing here → revert', () => {
-  const st = { services: [{ pointsHere: false }, { pointsHere: true }] };
-  assert.strictEqual(staleProxyNeedsRevert(false, st), true);
-});
-
-test('staleProxyNeedsRevert — dead process but nothing points here → no revert', () => {
-  const st = { services: [{ pointsHere: false }, { pointsHere: false }] };
-  assert.strictEqual(staleProxyNeedsRevert(false, st), false);
-});
-
-test('staleProxyNeedsRevert — defensive against missing/empty status', () => {
-  assert.strictEqual(staleProxyNeedsRevert(false, undefined), false);
-  assert.strictEqual(staleProxyNeedsRevert(false, {}), false);
-  assert.strictEqual(staleProxyNeedsRevert(false, { services: [] }), false);
-  assert.strictEqual(staleProxyNeedsRevert(false, { services: [null, undefined] }), false);
-});
-
-test('staleProxyNeedsRevert — only an exact pointsHere===true triggers a revert', () => {
-  assert.strictEqual(staleProxyNeedsRevert(false, { services: [{ pointsHere: 1 }] }), false);
-  assert.strictEqual(staleProxyNeedsRevert(false, { services: [{ pointsHere: 'yes' }] }), false);
-});
-
-test('parsePidFile — JSON with pid + proxyPort', () => {
-  assert.deepStrictEqual(parsePidFile('{"pid":12345,"proxyPort":7777}'), {
-    pid: 12345,
-    proxyPort: 7777,
-  });
-});
-
-test('parsePidFile — JSON with pid only → proxyPort null', () => {
-  assert.deepStrictEqual(parsePidFile('{"pid":42}'), { pid: 42, proxyPort: null });
-});
-
-test('parsePidFile — numeric-string proxyPort is coerced', () => {
-  assert.deepStrictEqual(parsePidFile('{"pid":42,"proxyPort":"9090"}'), {
-    pid: 42,
-    proxyPort: 9090,
-  });
-});
-
-test('parsePidFile — legacy bare PID (pre-port format) still parses', () => {
-  assert.deepStrictEqual(parsePidFile('12345'), { pid: 12345, proxyPort: null });
-  assert.deepStrictEqual(parsePidFile('  12345\n'), { pid: 12345, proxyPort: null });
-});
-
-test('parsePidFile — empty / whitespace / garbage / bad pid → null', () => {
-  assert.strictEqual(parsePidFile(''), null);
-  assert.strictEqual(parsePidFile('   \n'), null);
-  assert.strictEqual(parsePidFile(undefined), null);
-  assert.strictEqual(parsePidFile('not-a-pid'), null);
-  assert.strictEqual(parsePidFile('{"pid":"nope"}'), null);
-  assert.strictEqual(parsePidFile('{"proxyPort":7777}'), null);
-});
-
-test('staleProxyNeedsRevert — known port that matches → revert', () => {
-  const st = { services: [{ pointsHere: true, port: 7777 }] };
-  assert.strictEqual(staleProxyNeedsRevert(false, st, 7777), true);
-});
-
-test('staleProxyNeedsRevert — pointsHere but DIFFERENT port → no revert', () => {
-  // The user's-other-local-proxy case: intercept ran on 7777, user has an
-  // unrelated proxy on 9999. Must not be clobbered.
-  const st = { services: [{ pointsHere: true, port: 9999 }] };
-  assert.strictEqual(staleProxyNeedsRevert(false, st, 7777), false);
-});
-
-test('staleProxyNeedsRevert — unknown/legacy port (null) falls back to host-only', () => {
-  const st = { services: [{ pointsHere: true, port: 9999 }] };
-  assert.strictEqual(staleProxyNeedsRevert(false, st, null), true);
-  assert.strictEqual(staleProxyNeedsRevert(false, st, undefined), true);
-  // Non-integer expectedPort is treated as unknown, not as a failed match.
-  assert.strictEqual(staleProxyNeedsRevert(false, st, '7777'), true);
-});
-
-test('staleProxyNeedsRevert — matching port among multiple services', () => {
-  const st = {
-    services: [
-      { pointsHere: false, port: 7777 },
-      { pointsHere: true, port: 8080 },
-      { pointsHere: true, port: 7777 },
-    ],
-  };
-  assert.strictEqual(staleProxyNeedsRevert(false, st, 7777), true);
-  assert.strictEqual(staleProxyNeedsRevert(false, st, 3128), false);
-});
-
 test('kdeProxyConfigOps returns the expected arg vectors', () => {
   const ops = kdeProxyConfigOps(7777);
   assert.deepStrictEqual(ops.on, [
@@ -229,4 +162,56 @@ test('kdeProxyConfigOps returns the expected arg vectors', () => {
 test('binExists finds an on-PATH binary and rejects a junk name', () => {
   assert.strictEqual(binExists('sh'), true);
   assert.strictEqual(binExists('definitely-not-a-real-bin-xyz'), false);
+});
+
+test('enabling refuses an unrelated or uninspectable system proxy', () => {
+  assert.match(assessEnable(snapshot(service({
+    httpEnabled: true, server: '10.0.0.2', port: 8080, activeProxy: true,
+  })), null, 7777, ownerId).error, /unrelated/);
+  assert.match(assessEnable(snapshot(service({ inspectable: false })), null, 7777, ownerId).error,
+    /Cannot verify/);
+  assert.deepStrictEqual(assessEnable(snapshot(service()), null, 7777, ownerId), { ok: true });
+});
+
+test('only the owning instance can treat its existing proxy as enabled', () => {
+  const ours = snapshot(service({
+    httpEnabled: true, httpsEnabled: true,
+    server: '127.0.0.1', port: 7777,
+    httpsServer: '127.0.0.1', httpsPort: 7777, activeProxy: true,
+  }));
+  assert.deepStrictEqual(assessEnable(ours, owner, 7777, ownerId), { ok: true, already: true });
+  assert.match(assessEnable(ours, owner, 7777, otherOwnerId).error, /ownership/);
+  assert.match(assessEnable(ours, owner, 8888, ownerId).error, /ownership/);
+});
+
+test('disabling leaves unrelated and changed proxy settings alone', () => {
+  const ours = snapshot(service({
+    httpEnabled: true, httpsEnabled: true,
+    server: '127.0.0.1', port: 7777,
+    httpsServer: '127.0.0.1', httpsPort: 7777, activeProxy: true,
+  }));
+  assert.deepStrictEqual(assessDisable(ours, null, ownerId).plans, []);
+  assert.deepStrictEqual(assessDisable(ours, owner, otherOwnerId).plans, []);
+  assert.deepStrictEqual(assessDisable(ours, owner, ownerId).plans,
+    [{ service: 'Wi-Fi', http: true, https: true }]);
+
+  const changed = snapshot(service({
+    httpEnabled: true, httpsEnabled: true,
+    server: '10.0.0.2', port: 8080,
+    httpsServer: '10.0.0.2', httpsPort: 8080, activeProxy: true,
+  }));
+  assert.deepStrictEqual(assessDisable(changed, owner, ownerId).plans, []);
+});
+
+test('macOS disables only an unchanged protocol; Linux waits if one changed', () => {
+  const mixedService = service({
+    httpEnabled: true, httpsEnabled: true,
+    server: '127.0.0.1', port: 7777,
+    httpsServer: '10.0.0.2', httpsPort: 8080, activeProxy: true,
+  });
+  assert.deepStrictEqual(assessDisable(snapshot(mixedService), owner, ownerId).plans,
+    [{ service: 'Wi-Fi', http: true, https: false }]);
+  const linuxOwner = { ...owner, platform: 'linux' };
+  assert.deepStrictEqual(assessDisable(snapshot(mixedService, 'linux'), linuxOwner, ownerId).plans, []);
+  assert.strictEqual(assessDisable(snapshot(mixedService, 'linux'), linuxOwner, ownerId).partial, true);
 });
